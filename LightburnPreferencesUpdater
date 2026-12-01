@@ -1,0 +1,223 @@
+#Requires -Version 5.1
+# Run in Windows PowerShell 5.1 with -STA as an administrator.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+Import-Module ActiveDirectory -ErrorAction Stop
+
+$domainDN = (Get-ADDomain -ErrorAction Stop).DistinguishedName
+$defaultOU = $domainDN
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'FabLab Preferences Deployment'
+$form.Size = New-Object System.Drawing.Size(850, 700)
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
+
+function Add-Label([string]$text, [int]$x, [int]$y, [int]$width) {
+    $control = New-Object System.Windows.Forms.Label
+    $control.Text = $text
+    $control.SetBounds($x, $y, $width, 20)
+    $form.Controls.Add($control)
+}
+function Add-Button([string]$text, [int]$x, [int]$y, [int]$width, [int]$height) {
+    $control = New-Object System.Windows.Forms.Button
+    $control.Text = $text
+    $control.SetBounds($x, $y, $width, $height)
+    $form.Controls.Add($control)
+    return $control
+}
+Add-Label 'Preferences file' 20 20 300
+$txtFile = New-Object System.Windows.Forms.TextBox
+$txtFile.SetBounds(20, 45, 665, 25)
+$txtFile.ReadOnly = $true
+$form.Controls.Add($txtFile)
+$btnBrowse = Add-Button 'Browse...' 695 43 115 28
+
+Add-Label 'Active Directory OU (distinguished name)' 20 85 500
+$txtOU = New-Object System.Windows.Forms.TextBox
+$txtOU.SetBounds(20, 110, 790, 25)
+$txtOU.Text = $defaultOU
+$form.Controls.Add($txtOU)
+
+Add-Label 'Destination relative to each user profile' 20 150 500
+$txtDestination = New-Object System.Windows.Forms.TextBox
+$txtDestination.SetBounds(20, 175, 790, 25)
+$txtDestination.Text = 'AppData\Local\LightBurn\prefs.ini'
+$form.Controls.Add($txtDestination)
+
+$btnDiscover = Add-Button 'Discover Computers' 20 220 180 35
+Add-Label 'Discovered computers:' 220 228 160
+$lblCount = New-Object System.Windows.Forms.Label
+$lblCount.Text = '0'
+$lblCount.SetBounds(385, 228, 200, 20)
+$form.Controls.Add($lblCount)
+
+$lstComputers = New-Object System.Windows.Forms.CheckedListBox
+$lstComputers.SetBounds(20, 270, 790, 130)
+$lstComputers.CheckOnClick = $true
+$form.Controls.Add($lstComputers)
+$btnAll = Add-Button 'Select All' 20 410 110 28
+$btnNone = Add-Button 'Select None' 140 410 110 28
+$btnDeploy = Add-Button 'Deploy to Selected Computers' 20 450 790 40
+$btnDeploy.BackColor = [System.Drawing.Color]::SteelBlue
+$btnDeploy.ForeColor = [System.Drawing.Color]::White
+$btnDeploy.FlatStyle = 'Flat'
+
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.SetBounds(20, 510, 790, 135)
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = 'Vertical'
+$form.Controls.Add($txtLog)
+
+function Write-Log([string]$message) {
+    $txtLog.AppendText(('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $message) + "`r`n")
+    $txtLog.SelectionStart = $txtLog.TextLength
+    $txtLog.ScrollToCaret()
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+$btnBrowse.Add_Click({
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Filter = 'INI Files (*.ini)|*.ini|All Files (*.*)|*.*'
+    $dialog.Title = 'Select prefs.ini'
+    try {
+        if ($dialog.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+            $txtFile.Text = $dialog.FileName
+        }
+    } finally { $dialog.Dispose() }
+})
+
+$btnDiscover.Add_Click({
+    $lstComputers.Items.Clear()
+    $lblCount.Text = '0'
+    try {
+        Write-Log 'Searching Active Directory...'
+        $computers = @(Get-ADComputer -Filter 'Enabled -eq $true' -SearchBase $txtOU.Text.Trim() -SearchScope Subtree -Properties DNSHostName -ErrorAction Stop | Sort-Object Name)
+        foreach ($computer in $computers) {
+            $name = if ($computer.DNSHostName) { $computer.DNSHostName } else { $computer.Name }
+            [void]$lstComputers.Items.Add($name, $true)
+        }
+        $lblCount.Text = [string]$computers.Count
+        Write-Log "Discovered $($computers.Count) enabled computers."
+    } catch { Write-Log "DISCOVERY ERROR: $($_.Exception.Message)" }
+})
+$btnAll.Add_Click({ for ($i = 0; $i -lt $lstComputers.Items.Count; $i++) { $lstComputers.SetItemChecked($i, $true) } })
+$btnNone.Add_Click({ for ($i = 0; $i -lt $lstComputers.Items.Count; $i++) { $lstComputers.SetItemChecked($i, $false) } })
+
+# Runs entirely on each target computer. Only the staged file crosses the network.
+$remoteDeploy = {
+    param([string]$relativeDestination, [string]$stagedFile)
+    $success = 0
+    $failed = 0
+    $details = New-Object System.Collections.Generic.List[string]
+    $profilesRoot = Join-Path $env:SystemDrive 'Users'
+    $profiles = @(Get-ChildItem -LiteralPath $profilesRoot -Directory -Force -ErrorAction Stop |
+        Where-Object {
+            $_.Name -notin @('Public', 'All Users', 'Default User') -and
+            -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        })
+    foreach ($profile in $profiles) {
+        $destination = Join-Path $profile.FullName $relativeDestination
+        $destinationFolder = Split-Path -Path $destination -Parent
+        try {
+            if (-not (Test-Path -LiteralPath $destinationFolder -PathType Container)) {
+                New-Item -ItemType Directory -Path $destinationFolder -Force -ErrorAction Stop | Out-Null
+            }
+            Copy-Item -LiteralPath $stagedFile -Destination $destination -Force -ErrorAction Stop
+            $success++
+            $details.Add("[OK] $destination")
+        } catch {
+            $failed++
+            $details.Add("[FAILED] ${destination}: $($_.Exception.Message)")
+        }
+    }
+    [PSCustomObject]@{
+        Computer = $env:COMPUTERNAME
+        Success = $success
+        Failed = $failed
+        Details = @($details.ToArray())
+    }
+}
+
+$btnDeploy.Add_Click({
+    $sourceFile = $txtFile.Text.Trim()
+    $relativeDestination = $txtDestination.Text.Trim()
+    if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+        [void][System.Windows.Forms.MessageBox]::Show('Select a valid source file.', 'Missing file')
+        return
+    }
+    # Restrict the destination to a normal path inside AppData.
+    if ([string]::IsNullOrWhiteSpace($relativeDestination) -or
+        [System.IO.Path]::IsPathRooted($relativeDestination) -or
+        $relativeDestination -notmatch '^AppData[\\/](Roaming|Local|LocalLow)[\\/].+' -or
+        $relativeDestination -match '(^|[\\/])\.{1,2}([\\/]|$)' -or
+        $relativeDestination -match '[:*?"<>|]' -or
+        $relativeDestination.EndsWith('\') -or $relativeDestination.EndsWith('/')) {
+        [void][System.Windows.Forms.MessageBox]::Show('Enter a file path under AppData\Roaming, AppData\Local, or AppData\LocalLow.', 'Invalid destination')
+        return
+    }
+    $selected = @(foreach ($item in $lstComputers.CheckedItems) { [string]$item })
+    if ($selected.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('Select at least one computer.', 'No computers selected')
+        return
+    }
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+        "Deploy to $($selected.Count) computers? Existing destination files will be overwritten.",
+        'Confirm deployment',
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $btnDeploy.Enabled = $false
+    $btnDiscover.Enabled = $false
+    $computerSuccess = 0
+    $computerFailed = 0
+    try {
+        foreach ($computerName in $selected) {
+            Write-Log "Connecting to $computerName..."
+            $session = $null
+            $stage = $null
+            try {
+                $session = New-PSSession -ComputerName $computerName -ErrorAction Stop
+                $stage = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {
+                    $folder = Join-Path $env:ProgramData ('PrefsDeploy\' + [guid]::NewGuid().ToString('N'))
+                    New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
+                    $folder
+                }
+                $remoteFile = Join-Path $stage 'prefs.ini'
+                Write-Log "$computerName : transferring source once..."
+                Copy-Item -LiteralPath $sourceFile -Destination $remoteFile -ToSession $session -Force -ErrorAction Stop
+                $result = Invoke-Command -Session $session -ScriptBlock $remoteDeploy -ArgumentList $relativeDestination, $remoteFile -ErrorAction Stop
+                foreach ($detail in $result.Details) { Write-Log "${computerName}: $detail" }
+                Write-Log "${computerName}: $($result.Success) copied, $($result.Failed) failed."
+                if ($result.Failed -eq 0 -and $result.Success -gt 0) { $computerSuccess++ }
+                else { $computerFailed++ }
+            } catch {
+                Write-Log "ERROR on ${computerName}: $($_.Exception.Message)"
+                $computerFailed++
+            } finally {
+                if ($session) {
+                    if ($stage) {
+                        try {
+                            Invoke-Command -Session $session -ArgumentList $stage -ErrorAction Stop -ScriptBlock {
+                                param($folder)
+                                Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop
+                            } | Out-Null
+                        } catch { Write-Log "WARNING on ${computerName}: staging cleanup failed: $($_.Exception.Message)" }
+                    }
+                    Remove-PSSession -Session $session
+                }
+            }
+        }
+    } finally {
+        Write-Log "DEPLOYMENT COMPLETE: $computerSuccess successful computers; $computerFailed failed computers."
+        $btnDeploy.Enabled = $true
+        $btnDiscover.Enabled = $true
+    }
+})
+
+[void]$form.ShowDialog()
+$form.Dispose()
