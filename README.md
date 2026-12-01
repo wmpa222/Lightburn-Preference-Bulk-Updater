@@ -96,5 +96,3 @@ Do not commit real preferences files if they contain personal information, token
 
 ## License
 MIT
-
-Add a license file if you want to define how others may use and modify the project.
